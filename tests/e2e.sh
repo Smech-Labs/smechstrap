@@ -99,6 +99,31 @@ check "--json passes events through" bash -c "sudo -n '$STRAP' --spk '$SPK' --re
 check "spk's own events are in the stream" bash -c "sudo -n '$STRAP' --spk '$SPK' --repo-dir '$W/repos.d' --json -n $W/root9b base | grep -q '\"event\":\"plan\"'"
 check "a failure is a JSON error" bash -c "sudo -n '$STRAP' --spk '$SPK' --repo-dir '$W/repos.d' --json $W/root10 | grep -q '\"event\":\"error\"'; true"
 
+echo "== snapshot (signed metadata and packages, bootstrap from a date)"
+export GNUPGHOME=$W/gnupg; mkdir -p "$GNUPGHOME"; chmod 700 "$GNUPGHOME"
+if gpg --batch --pinentry-mode loopback --passphrase "" --quick-generate-key "Strap Test <test@example.invalid>" rsa2048 sign never >/dev/null 2>&1; then
+  gpg --armor --export > $W/snapkey.asc
+  SR=$W/snappy/20261219/$(uname -m); mkdir -p $SR
+  cp $R/base-1.0-*.rpm $R/extra-1.0-*.rpm $SR/
+  rpmsign --define "_gpg_name Strap Test" --define "_gpg_path $GNUPGHOME" --addsign $SR/*.rpm >/dev/null 2>&1
+  createrepo_c -q $SR
+  gpg --batch --yes --detach-sign --armor -o $SR/repodata/repomd.xml.asc $SR/repodata/repomd.xml
+  SS() { sudo -n env SMECHSTRAP_SNAPPY_URL=file://$W/snappy "$STRAP" --spk "$SPK" --snapshot-key $W/snapkey.asc "$@"; }
+  check "bootstraps from a snapshot date" SS --snapshot 20261219 $W/rootS base extra
+  check "the snapshot packages are installed" rpm --root $W/rootS -q base extra-1.0
+  check "the new system keeps the snapshot repository (pinned to that date)" grep -q "snappy/20261219" $W/rootS/etc/yum.repos.d/snappy.repo
+  refuse "a package the snapshot lacks is refused (no other repository is used)" SS --snapshot 20261219 $W/rootS2 app
+  refuse "a date that does not exist is refused" SS --snapshot 20200101 $W/rootS3 base
+  refuse "a bad date is refused" SS --snapshot rolling $W/rootS4 base
+  refuse "a missing key is refused" sudo -n env SMECHSTRAP_SNAPPY_URL=file://$W/snappy "$STRAP" --spk "$SPK" --snapshot-key /nonexistent --snapshot 20261219 $W/rootS5 base
+  # a snapshot whose metadata is signed by someone else must be refused
+  gpg --batch --pinentry-mode loopback --passphrase "" --quick-generate-key "Other <other@example.invalid>" rsa2048 sign never >/dev/null 2>&1
+  gpg --armor --export "other@example.invalid" > $W/otherkey.asc
+  refuse "a snapshot signed with another key is refused" sudo -n env SMECHSTRAP_SNAPPY_URL=file://$W/snappy "$STRAP" --spk "$SPK" --snapshot-key $W/otherkey.asc --snapshot 20261219 $W/rootS6 base
+else
+  echo "  (no gpg key could be made: snapshot checks skipped)"
+fi
+
 echo
 echo "passed: $PASS, failed: $FAIL"
 [ $FAIL -eq 0 ]

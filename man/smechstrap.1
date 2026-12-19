@@ -1,0 +1,80 @@
+.TH SMECHSTRAP 1 "December 2026" "smechstrap 0.1.0" "SmechOS"
+.SH NAME
+smechstrap \- bootstrap a SmechOS root from a list of packages
+.SH SYNOPSIS
+.B smechstrap
+[\fIoptions\fR] \fIroot\fR \fIpackage\fR|@\fIlistfile\fR...
+.SH DESCRIPTION
+.B smechstrap
+builds a SmechOS system in the directory \fIroot\fR, like debootstrap or pacstrap. It prepares the root, runs one
+\fBspk install\fR(1) into it (spk solves, downloads, checks signatures and installs), and leaves the repository
+configuration in the new system so that spk works there at once. The SmechOS netinst installer uses it as its payload.
+.PP
+The root must be absent or empty (\fB\-\-force\fR allows a non-empty one). A package is a name, \fIname\-version\fR or
+\fIname\-version\-release\fR. \fB@\fIlistfile\fR (or \fB\-\-list\fR \fIfile\fR) reads one package per line; blank
+lines and text after # are ignored.
+.PP
+In order: the root and the list are checked; the skeleton (dev, proc, sys, run, tmp, var/lib/rpm, ...) and an empty RPM
+database are made; spk installs with SPK_ROOT set to the root, while /proc, /sys and /dev are bind-mounted into the
+root for the packages' scripts inside a private mount namespace (nothing stays mounted afterwards); then the .repo
+files and the GPG key files they name (file:// URLs) are copied into the new system, and a resolv.conf if it has none.
+.SH OPTIONS
+.TP
+.BR \-\-list " " \fIfile\fR
+The same as @\fIfile\fR.
+.TP
+.BR \-\-repo\-dir " " \fIdir\fR
+Directory of .repo files to use (default /etc/yum.repos.d).
+.TP
+.BR \-\-repo\-file " " \fIfile\fR
+Use this .repo file (repeatable). Replaces \fB\-\-repo\-dir\fR.
+.TP
+.BR \-\-only\-repo " " \fIid\fR
+Solve against this repository alone.
+.TP
+.BR \-\-snapshot " " \fIdate\fR
+Bootstrap from the frozen Snappy snapshot of that date (YYYYMMDD), and nothing else: a repository "snappy" at
+$SMECHSTRAP_SNAPPY_URL/\fIdate\fR/$basearch, with signed metadata and signed packages. The new system keeps that
+repository, so it stays on the snapshot.
+.TP
+.BR \-\-snapshot\-key " " \fIfile\fR
+The GPG key of the snapshot (default /etc/pki/rpm\-gpg/RPM\-GPG\-KEY\-smechos).
+.TP
+.BR \-\-enablerepo " " \fIid\fR ", " \-\-disablerepo " " \fIid\fR
+Enable or disable repositories for this run (comma-separated; * means all).
+.TP
+.BR \-\-spk " " \fIpath\fR
+The spk binary (default $SMECHSTRAP_SPK, else spk from PATH).
+.TP
+.BR \-n ", " \-\-dry\-run
+Show what would be installed. The root is not created.
+.TP
+.B \-\-json
+Machine-readable output: spk's JSON lines, between {"event":"strap","phase":...} events of smechstrap; a failure is
+{"event":"error","message":...}.
+.TP
+.B \-\-force
+Allow a root that is not empty.
+.TP
+.B \-\-no\-mounts
+Do not mount /proc, /sys and /dev in the root for the package scripts.
+.TP
+.B \-\-no\-copy\-repos
+Leave the repository configuration out of the new system.
+.SH ENVIRONMENT
+.TP
+.B SMECHSTRAP_SPK
+The spk binary.
+.TP
+.B SMECHSTRAP_SNAPPY_URL
+Base URL of the snapshots (default https://rpm.smechlabs.org/snappy).
+.SH EXIT STATUS
+0 on success; spk's exit status when the install failed (the root is left as it is); 1 for other errors.
+.SH FILES
+.TP
+.I /etc/yum.repos.d/*.repo
+The repositories used by default.
+.SH SEE ALSO
+.BR spk (1)
+.SH AUTHOR
+Smech. MIT license.

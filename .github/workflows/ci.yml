@@ -1,0 +1,16 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and unit tests
+        run: |
+          cargo build --release
+          cargo test --release
+      - name: Format
+        run: cargo fmt --check
