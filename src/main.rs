@@ -20,7 +20,15 @@ struct Options {
     repo_dir: Option<String>,
     repo_files: Vec<String>,
     only_repo: Option<String>,
+    /// `id=url` repositories given on the command line (written to a private .repo file)
+    repos: Vec<(String, String)>,
+    /// GPG key file for the `--repo` repositories; without one they are not signature-checked
+    repo_key: Option<String>,
+    /// where the .repo files go inside the new system (default etc/yum.repos.d)
+    repo_target: Option<String>,
     snapshot: Option<String>,
+    snapshot_url: Option<String>,
+    snapshot_id: Option<String>,
     snapshot_key: Option<String>,
     enable: Vec<String>,
     disable: Vec<String>,
@@ -29,6 +37,7 @@ struct Options {
     force: bool,
     no_mounts: bool,
     no_copy_repos: bool,
+    no_skeleton: bool,
 }
 
 fn usage() {
@@ -45,22 +54,32 @@ Options:
   --list <file>        the same as @file
   --repo-dir <dir>     directory of .repo files to use (default /etc/yum.repos.d)
   --repo-file <file>   use this .repo file (repeatable); replaces --repo-dir
+  --repo <id>=<url>    a repository given inline (repeatable): baseurl <url>; replaces --repo-dir
+  --repo-key <file>    GPG key file for the --repo repositories (without it they are not signature-checked)
+  --repo-target <dir>  where the repository files go inside the new system (default etc/yum.repos.d)
   --only-repo <id>     solve against this repository alone
-  --snapshot <date>    bootstrap from the frozen Snappy snapshot of that date (YYYYMMDD), and nothing else:
-                       a repository 'snappy' at $SMECHSTRAP_SNAPPY_URL/<date>/$basearch (default
-                       https://rpm.smechlabs.org/snappy), signed metadata and packages
-  --snapshot-key <f>   the GPG key of the snapshot (default /etc/pki/rpm-gpg/RPM-GPG-KEY-smechos)
+  --snapshot <label>   bootstrap from a frozen snapshot repository, and nothing else; needs --snapshot-url and
+                       --snapshot-key. The label is a name made of letters, digits, '.', '_' and '-'
+  --snapshot-url <url> base URL of the snapshots: the repository is <url>/<label>/$basearch
+                       (or $SMECHSTRAP_SNAPSHOT_URL), signed metadata and packages
+  --snapshot-id <id>   repository id of the snapshot (default snapshot)
+  --snapshot-key <f>   the GPG key file of the snapshot (or $SMECHSTRAP_SNAPSHOT_KEY)
   --enablerepo <id>    enable a repository for this run (comma-separated ids)
   --disablerepo <id>   disable a repository for this run (* means all)
   --spk <path>         the spk binary (default: $SMECHSTRAP_SPK, else spk from PATH)
+  --config <file>      options from a file (default: $SMECHSTRAP_CONFIG, else /etc/smechstrap.conf if it exists)
   -n, --dry-run        show what would be installed, change nothing (the root is not created)
   --json               machine-readable output: spk's JSON lines, with smechstrap's own events
   --force              allow a root that is not empty
+  --no-skeleton        do not create the base directories in the root (it is already prepared)
   --no-mounts          do not mount /proc, /sys and /dev in the root for the package scripts
   --no-copy-repos      leave the repository configuration out of the new system
   -h, --help, --version
 
-The new system gets the .repo files and the GPG keys they name, so spk works in it right away.
+A package list may be read from standard input with @-. The config file has one option per line, as `name = value`
+or `name` alone for a flag (the same names as above, without the dashes); command-line options come after it.
+The new system gets the .repo files and the GPG keys they name, so spk works in it right away. If /proc, /sys or
+/dev cannot be mounted in the root, smechstrap warns and goes on.
 Needs root (rpm installs into the root with chroot)."
     );
 }
@@ -81,12 +100,28 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             "--force" => o.force = true,
             "--no-mounts" => o.no_mounts = true,
             "--no-copy-repos" => o.no_copy_repos = true,
+            "--no-skeleton" => o.no_skeleton = true,
+            "--config" => {
+                // already applied by main() before parsing; accepted here so it is not an unknown option
+                value(&mut i, a)?;
+            }
             "--spk" => o.spk = Some(value(&mut i, a)?),
             "--repo-dir" => o.repo_dir = Some(value(&mut i, a)?),
             "--repo-file" => o.repo_files.push(value(&mut i, a)?),
+            "--repo" => o.repos.push(parse_inline_repo(&value(&mut i, a)?)?),
+            "--repo-key" => o.repo_key = Some(value(&mut i, a)?),
+            "--repo-target" => o.repo_target = Some(value(&mut i, a)?),
             "--only-repo" => o.only_repo = Some(value(&mut i, a)?),
             "--snapshot" => o.snapshot = Some(value(&mut i, a)?),
+            "--snapshot-url" => o.snapshot_url = Some(value(&mut i, a)?),
+            "--snapshot-id" => o.snapshot_id = Some(value(&mut i, a)?),
             "--snapshot-key" => o.snapshot_key = Some(value(&mut i, a)?),
+            _ if a.starts_with("--config=") => {}
+            _ if a.starts_with("--repo=") => o.repos.push(parse_inline_repo(&a[7..])?),
+            _ if a.starts_with("--repo-key=") => o.repo_key = Some(a[11..].to_string()),
+            _ if a.starts_with("--repo-target=") => o.repo_target = Some(a[14..].to_string()),
+            _ if a.starts_with("--snapshot-url=") => o.snapshot_url = Some(a[15..].to_string()),
+            _ if a.starts_with("--snapshot-id=") => o.snapshot_id = Some(a[14..].to_string()),
             "--enablerepo" => o.enable.push(value(&mut i, a)?),
             "--disablerepo" => o.disable.push(value(&mut i, a)?),
             "--list" => positional.push(format!("@{}", value(&mut i, a)?)),
@@ -118,38 +153,159 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
     if o.packages.is_empty() {
         return Err("no packages given. Name them, or use @listfile".to_string());
     }
-    if o.repo_dir.is_some() && !o.repo_files.is_empty() {
-        return Err("use --repo-dir or --repo-file, not both".to_string());
+    let sources = usize::from(o.repo_dir.is_some())
+        + usize::from(!o.repo_files.is_empty())
+        + usize::from(!o.repos.is_empty());
+    if sources > 1 {
+        return Err("use only one of --repo-dir, --repo-file and --repo".to_string());
+    }
+    if o.repo_key.is_some() && o.repos.is_empty() {
+        return Err("--repo-key goes with --repo".to_string());
     }
     if let Some(label) = &o.snapshot {
         if !valid_snapshot_label(label) {
-            return Err(format!("'{label}' is not a snapshot date (YYYYMMDD)"));
+            return Err(format!(
+                "'{label}' is not a snapshot name (letters, digits, '.', '_' and '-'; it must start with a letter or digit)"
+            ));
         }
-        if o.repo_dir.is_some() || !o.repo_files.is_empty() || o.only_repo.is_some() {
-            return Err("--snapshot brings its own repository; do not combine it with --repo-dir, --repo-file or --only-repo".to_string());
+        if sources > 0 || o.only_repo.is_some() {
+            return Err("--snapshot brings its own repository; do not combine it with --repo-dir, --repo-file, --repo or --only-repo".to_string());
         }
-        o.only_repo = Some("snappy".to_string());
+        let id = o.snapshot_id.clone().unwrap_or_else(|| "snapshot".to_string());
+        if !valid_repo_id(&id) {
+            return Err(format!("'{id}' is not a valid repository id"));
+        }
+        o.only_repo = Some(id);
+    } else if o.snapshot_url.is_some() || o.snapshot_id.is_some() || o.snapshot_key.is_some() {
+        return Err("--snapshot-url, --snapshot-id and --snapshot-key go with --snapshot".to_string());
     }
     Ok(o)
 }
 
-/// A snapshot is named by its date: eight digits.
+/// A snapshot is named by a label: letters, digits, '.', '_' and '-', starting with a letter or digit
+/// (a date like 20261219 is the usual one). No path separators, so it cannot leave the snapshot directory.
 fn valid_snapshot_label(label: &str) -> bool {
-    label.len() == 8 && label.bytes().all(|b| b.is_ascii_digit())
+    !label.is_empty()
+        && label.len() <= 64
+        && label.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+}
+
+/// A repository id as it appears in a .repo file: no whitespace, brackets or slashes.
+fn valid_repo_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-' || b == b':')
+}
+
+/// `id=url` as given to --repo.
+fn parse_inline_repo(text: &str) -> Result<(String, String), String> {
+    let (id, url) = text
+        .split_once('=')
+        .ok_or(format!("--repo needs id=url, got '{text}'"))?;
+    if !valid_repo_id(id) {
+        return Err(format!("'{id}' is not a valid repository id"));
+    }
+    if url.is_empty() || url.contains(char::is_whitespace) || url.contains('\n') {
+        return Err(format!("'{url}' is not a usable repository URL"));
+    }
+    Ok((id.to_string(), url.to_string()))
+}
+
+/// The .repo file for the --repo repositories. With a key they are signature-checked; without one they are not.
+fn inline_repo_file(repos: &[(String, String)], key: Option<&str>) -> String {
+    let mut t = String::new();
+    for (id, url) in repos {
+        t.push_str(&format!("[{id}]\nname={id}\nbaseurl={url}\nenabled=1\n"));
+        match key {
+            Some(k) => t.push_str(&format!("gpgcheck=1\ngpgkey=file://{k}\n")),
+            None => t.push_str("gpgcheck=0\n"),
+        }
+        t.push('\n');
+    }
+    t
 }
 
 /// The .repo file of a snapshot: signed metadata and signed packages, one repository, and the key to check them.
-fn snapshot_repo(base_url: &str, label: &str, key: &str) -> String {
+fn snapshot_repo(id: &str, base_url: &str, label: &str, key: &str) -> String {
     format!(
-        "[snappy]\nname=SmechOS Snappy {label}\nbaseurl={}/{label}/$basearch\nenabled=1\ngpgcheck=1\nrepo_gpgcheck=1\ngpgkey=file://{key}\n",
+        "[{id}]\nname=Snapshot {label}\nbaseurl={}/{label}/$basearch\nenabled=1\ngpgcheck=1\nrepo_gpgcheck=1\ngpgkey=file://{key}\n",
         base_url.trim_end_matches('/')
     )
 }
 
+/// The options of a config file as command-line arguments: `name = value` becomes `--name=value`, a bare `name`
+/// becomes `--name`. Blank lines and `#` comments are skipped.
+fn config_to_args(text: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for (n, raw) in text.lines().enumerate() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (key, value) = match line.split_once(|c: char| c == '=' || c.is_whitespace()) {
+            Some((k, v)) => (k.trim(), v.trim().trim_start_matches('=').trim()),
+            None => (line, ""),
+        };
+        if key.is_empty() || key.starts_with('-') || !key.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
+            return Err(format!("config line {}: '{key}' is not an option name", n + 1));
+        }
+        if matches!(key, "config" | "help" | "version") {
+            return Err(format!("config line {}: '{key}' cannot be set in a config file", n + 1));
+        }
+        out.push(if value.is_empty() {
+            format!("--{key}")
+        } else {
+            format!("--{key}={value}")
+        });
+    }
+    Ok(out)
+}
+
+/// The config file named by --config, $SMECHSTRAP_CONFIG, or /etc/smechstrap.conf if it exists.
+fn load_config(args: &[String]) -> Result<Vec<String>, String> {
+    let mut path: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--config" {
+            path = args.get(i + 1).cloned();
+            if path.is_none() {
+                return Err("--config needs a value".to_string());
+            }
+            i += 1;
+        } else if let Some(p) = args[i].strip_prefix("--config=") {
+            path = Some(p.to_string());
+        }
+        i += 1;
+    }
+    let explicit = path.is_some() || std::env::var("SMECHSTRAP_CONFIG").is_ok();
+    let path = path
+        .or_else(|| std::env::var("SMECHSTRAP_CONFIG").ok())
+        .unwrap_or_else(|| "/etc/smechstrap.conf".to_string());
+    match std::fs::read_to_string(&path) {
+        Ok(text) => config_to_args(&text),
+        Err(e) if !explicit && e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("cannot read the config file {path}: {e}")),
+    }
+}
+
 /// The packages of a list file: one per line, `#` starts a comment, blank lines are skipped.
 fn read_list(path: &str) -> Result<Vec<String>, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("cannot read the package list {path}: {e}"))?;
+    let text = if path == "-" {
+        use std::io::Read;
+        let mut s = String::new();
+        std::io::stdin()
+            .read_to_string(&mut s)
+            .map_err(|e| format!("cannot read the package list from standard input: {e}"))?;
+        s
+    } else {
+        std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read the package list {path}: {e}"))?
+    };
     Ok(parse_list(&text))
 }
 
@@ -368,10 +524,11 @@ fn run_spk(opts: &Options, root: &Path, repo_dir: &Path, spk: &str) -> Result<i3
     } else {
         cmd = Command::new("unshare");
         cmd.args(["--mount", "--propagation", "private", "--", "sh", "-c"]);
-        cmd.arg("r=$1; shift; for d in proc sys dev; do mount --rbind \"/$d\" \"$r/$d\" || exit 126; done; exec \"$@\"");
+        cmd.arg("r=$1; shift; for d in proc sys dev; do mount --rbind \"/$d\" \"$r/$d\" || echo \"smechstrap: warning: cannot mount /$d in the root; package scripts may fail\" >&2; done; exec \"$@\"");
         cmd.arg("smechstrap").arg(root).arg(spk).args(&args);
     }
     cmd.env("SPK_ROOT", root).env("SPK_REPO_DIR", repo_dir);
+    // (the mount loop above warns and goes on when a mount fails; the install then runs without it)
     let status = cmd
         .status()
         .map_err(|e| format!("cannot run spk ({spk}): {e}"))?;
@@ -379,8 +536,8 @@ fn run_spk(opts: &Options, root: &Path, repo_dir: &Path, spk: &str) -> Result<i3
 }
 
 /// Leave the repositories in the new system: the .repo files, and the key files they name.
-fn copy_repos(root: &Path, files: &[PathBuf]) -> Result<(), String> {
-    let dest = root.join("etc/yum.repos.d");
+fn copy_repos(root: &Path, files: &[PathBuf], target: &str) -> Result<(), String> {
+    let dest = root.join(target.trim_start_matches('/'));
     std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
     for f in files {
         let name = f.file_name().ok_or("bad .repo path")?;
@@ -418,20 +575,42 @@ fn run(opts: Options) -> Result<i32, String> {
     std::fs::create_dir_all(&scratch).map_err(|e| e.to_string())?;
     let files = match opts.snapshot.clone() {
         Some(label) => {
+            // nothing is assumed about the distribution: the URL and the key must be given
             let key = opts
                 .snapshot_key
                 .clone()
-                .unwrap_or_else(|| "/etc/pki/rpm-gpg/RPM-GPG-KEY-smechos".to_string());
+                .or_else(|| std::env::var("SMECHSTRAP_SNAPSHOT_KEY").ok());
+            let base = opts
+                .snapshot_url
+                .clone()
+                .or_else(|| std::env::var("SMECHSTRAP_SNAPSHOT_URL").ok());
+            let (Some(key), Some(base)) = (key, base) else {
+                let _ = std::fs::remove_dir_all(&scratch);
+                return Err("--snapshot needs --snapshot-url and --snapshot-key (or $SMECHSTRAP_SNAPSHOT_URL and $SMECHSTRAP_SNAPSHOT_KEY)".to_string());
+            };
             if !Path::new(&key).is_file() {
                 let _ = std::fs::remove_dir_all(&scratch);
-                return Err(format!(
-                    "the snapshot key {key} does not exist (use --snapshot-key)"
-                ));
+                return Err(format!("the snapshot key {key} does not exist"));
             }
-            let base = std::env::var("SMECHSTRAP_SNAPPY_URL")
-                .unwrap_or_else(|_| "https://rpm.smechlabs.org/snappy".to_string());
-            let file = scratch.join("snappy.repo");
-            std::fs::write(&file, snapshot_repo(&base, &label, &key)).map_err(|e| e.to_string())?;
+            let id = opts.only_repo.clone().unwrap_or_else(|| "snapshot".to_string());
+            let file = scratch.join("snapshot.repo");
+            std::fs::write(&file, snapshot_repo(&id, &base, &label, &key))
+                .map_err(|e| e.to_string())?;
+            opts.repo_files = vec![file.to_string_lossy().into_owned()];
+            vec![file]
+        }
+        None if !opts.repos.is_empty() => {
+            if let Some(k) = &opts.repo_key {
+                if !Path::new(k).is_file() {
+                    let _ = std::fs::remove_dir_all(&scratch);
+                    return Err(format!("the repository key {k} does not exist"));
+                }
+            } else if !opts.json {
+                eprintln!("smechstrap: warning: --repo without --repo-key: the packages are not signature-checked");
+            }
+            let file = scratch.join("inline.repo");
+            std::fs::write(&file, inline_repo_file(&opts.repos, opts.repo_key.as_deref()))
+                .map_err(|e| e.to_string())?;
             opts.repo_files = vec![file.to_string_lossy().into_owned()];
             vec![file]
         }
@@ -467,7 +646,9 @@ fn run(opts: Options) -> Result<i32, String> {
             &format!(",\"root\":{}", json_str(&root_abs.to_string_lossy())),
         );
         if !opts.dry_run {
-            make_skeleton(&root_abs)?;
+            if !opts.no_skeleton {
+                make_skeleton(&root_abs)?;
+            }
             // an empty RPM database, so the first solve sees a system with nothing installed
             let _ = Command::new("rpm")
                 .arg("--root")
@@ -495,7 +676,8 @@ fn run(opts: Options) -> Result<i32, String> {
         if !opts.dry_run {
             emit(&opts, "finish", "");
             if !opts.no_copy_repos {
-                copy_repos(&root_abs, &files)?;
+                let target = opts.repo_target.as_deref().unwrap_or("etc/yum.repos.d");
+                copy_repos(&root_abs, &files, target)?;
             }
             copy_resolv_conf(&root_abs);
         }
@@ -517,7 +699,14 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let json = args.iter().any(|a| a == "--json");
-    let result = parse_args(&args).and_then(run);
+    // options from the config file come first, so the command line overrides them
+    let result = load_config(&args)
+        .map(|mut c| {
+            c.extend(args.iter().cloned());
+            c
+        })
+        .and_then(|all| parse_args(&all))
+        .and_then(run);
     match result {
         Ok(0) => ExitCode::SUCCESS,
         Ok(code) => {
@@ -665,31 +854,85 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_labels_are_dates() {
+    fn snapshot_labels_are_plain_names() {
         assert!(valid_snapshot_label("20261219"));
-        assert!(!valid_snapshot_label("2026-12-19"));
-        assert!(!valid_snapshot_label("rolling"));
+        assert!(valid_snapshot_label("2026-12-19"));
+        assert!(valid_snapshot_label("stable.1_a"));
         assert!(!valid_snapshot_label("../../etc"));
+        assert!(!valid_snapshot_label("a/b"));
+        assert!(!valid_snapshot_label(".hidden"));
+        assert!(!valid_snapshot_label("-x"));
         assert!(!valid_snapshot_label(""));
+        assert!(!valid_snapshot_label(&"a".repeat(65)));
     }
 
     #[test]
     fn snapshot_selects_its_own_repository_alone() {
         let o = parse_args(&args("--snapshot 20261219 /mnt kate")).unwrap();
-        assert_eq!(o.only_repo.as_deref(), Some("snappy"));
-        assert!(spk_args(&o).contains(&"--only-repo=snappy".to_string()));
-        assert!(parse_args(&args("--snapshot 2026 /mnt kate")).is_err());
+        assert_eq!(o.only_repo.as_deref(), Some("snapshot"));
+        assert!(spk_args(&o).contains(&"--only-repo=snapshot".to_string()));
+        let o = parse_args(&args("--snapshot 20261219 --snapshot-id snap /mnt kate")).unwrap();
+        assert_eq!(o.only_repo.as_deref(), Some("snap"));
+        assert!(parse_args(&args("--snapshot ../x /mnt kate")).is_err());
         assert!(parse_args(&args("--snapshot 20261219 --repo-dir /x /mnt kate")).is_err());
+        assert!(parse_args(&args("--snapshot 20261219 --repo a=http://x /mnt kate")).is_err());
         assert!(parse_args(&args("--snapshot 20261219 --only-repo rolling /mnt kate")).is_err());
+        assert!(parse_args(&args("--snapshot-url http://x /mnt kate")).is_err());
     }
 
     #[test]
-    fn the_snapshot_repo_file_is_signed_and_dated() {
-        let t = snapshot_repo("https://example.invalid/snappy/", "20261219", "/k.asc");
-        assert!(t.contains("baseurl=https://example.invalid/snappy/20261219/$basearch\n"));
+    fn the_snapshot_repo_file_is_signed_and_named() {
+        let t = snapshot_repo("snap", "https://example.invalid/s/", "20261219", "/k.asc");
+        assert!(t.starts_with("[snap]\n"));
+        assert!(t.contains("baseurl=https://example.invalid/s/20261219/$basearch\n"));
         assert!(t.contains("gpgcheck=1\nrepo_gpgcheck=1\n"));
         assert!(t.contains("gpgkey=file:///k.asc\n"));
         assert_eq!(gpg_key_paths(&t), vec!["/k.asc"]);
+    }
+
+    #[test]
+    fn inline_repos() {
+        assert_eq!(
+            parse_inline_repo("main=https://example.invalid/r/$basearch").unwrap(),
+            ("main".to_string(), "https://example.invalid/r/$basearch".to_string())
+        );
+        assert!(parse_inline_repo("noequals").is_err());
+        assert!(parse_inline_repo("bad id=http://x").is_err());
+        assert!(parse_inline_repo("a=").is_err());
+        assert!(parse_inline_repo("a=http://x y").is_err());
+        let o = parse_args(&args("--repo a=http://x/a --repo=b=http://x/b --repo-key /k /mnt kate")).unwrap();
+        assert_eq!(o.repos.len(), 2);
+        assert!(parse_args(&args("--repo a=http://x --repo-dir /d /mnt kate")).is_err());
+        assert!(parse_args(&args("--repo-key /k /mnt kate")).is_err());
+        let t = inline_repo_file(&o.repos, Some("/k"));
+        assert!(t.contains("[a]\nname=a\nbaseurl=http://x/a\nenabled=1\ngpgcheck=1\ngpgkey=file:///k\n"));
+        let t = inline_repo_file(&o.repos, None);
+        assert!(t.contains("gpgcheck=0\n") && !t.contains("gpgkey"));
+    }
+
+    #[test]
+    fn config_files_become_options() {
+        let a = config_to_args("# a config\njson\nrepo-target = etc/dnf.repos\nrepo=main=http://x/m  # inline\n\nsnapshot-id snap\n").unwrap();
+        assert_eq!(
+            a,
+            vec!["--json", "--repo-target=etc/dnf.repos", "--repo=main=http://x/m", "--snapshot-id=snap"]
+        );
+        assert!(config_to_args("--json").is_err());
+        assert!(config_to_args("Bad = 1").is_err());
+        assert!(config_to_args("config = /x").is_err());
+        // config options first, command line after: the command line wins for single values
+        let mut all = config_to_args("only-repo = a").unwrap();
+        all.extend(args("--only-repo b /mnt kate"));
+        assert_eq!(parse_args(&all).unwrap().only_repo.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn new_flags() {
+        let o = parse_args(&args("--no-skeleton --repo-target etc/x.d /mnt kate")).unwrap();
+        assert!(o.no_skeleton);
+        assert_eq!(o.repo_target.as_deref(), Some("etc/x.d"));
+        let o = parse_args(&args("--config /nonexistent /mnt kate")).unwrap();
+        assert_eq!(o.root, "/mnt");
     }
 
     #[test]

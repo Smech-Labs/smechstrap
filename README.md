@@ -26,6 +26,22 @@ failure, `{"event":"error",...}`.
 Repositories are standard `.repo` files (`--repo-dir`, default `/etc/yum.repos.d`, or `--repo-file`); smechstrap never
 reads or writes any other repository configuration. Needs root, `spk` 2.7.1 or newer (`--only-repo`, `--json`) and `rpm`.
 
+## Any host, any repository
+
+Nothing about a particular distribution is built in. Name the repositories on the command line, in a config file, or in
+`.repo` files:
+
+```sh
+sudo smechstrap --repo main=https://example.org/repo/\$basearch --repo-key /path/key.asc /mnt/sysroot @base.list
+sudo smechstrap --snapshot 20261219 --snapshot-url https://example.org/snapshots --snapshot-key /path/key.asc /mnt/sysroot @base.list
+printf "bash\ncoreutils\n" | sudo smechstrap /mnt/sysroot @-      # a list on standard input
+```
+
+`--config FILE` (default `/etc/smechstrap.conf` if it exists, or `$SMECHSTRAP_CONFIG`) holds options, one per line as
+`name = value` (a flag is just `name`); the command line comes after it and wins. `--repo-target` chooses where the
+repository files go in the new system, `--no-skeleton` leaves a prepared root alone, and a failed `/proc`, `/sys` or
+`/dev` mount is a warning, not an error. `--repo` repositories are not signature-checked unless `--repo-key` is given.
+
 ## Build and test
 
 ```sh

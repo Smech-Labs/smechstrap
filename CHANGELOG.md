@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.0 (2026-12-20)
+
+Setup-agnostic: nothing about SmechOS is built in any more.
+
+- `--repo id=url` (repeatable) and `--repo-key`: repositories given inline.
+- `--snapshot <label>` now takes any plain name (letters, digits, `.`, `_`, `-`), and needs `--snapshot-url` and
+  `--snapshot-key` (or `$SMECHSTRAP_SNAPSHOT_URL` / `$SMECHSTRAP_SNAPSHOT_KEY`); `--snapshot-id` names the repository
+  (default `snapshot`). **Breaking:** the old built-in URL, key path and the `snappy` id are gone.
+- `--config FILE` (default `/etc/smechstrap.conf` or `$SMECHSTRAP_CONFIG`): options from a file.
+- `@-` reads the package list from standard input.
+- `--repo-target <dir>`: where the repository files go in the new system.
+- `--no-skeleton`: leave a prepared root as it is.
+- A failed mount of `/proc`, `/sys` or `/dev` is a warning, not an error.
+
 ## 0.1.0 (2026-12-19)
 
 First release.

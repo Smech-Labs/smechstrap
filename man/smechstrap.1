@@ -1,4 +1,4 @@
-.TH SMECHSTRAP 1 "December 2026" "smechstrap 0.1.0" "SmechOS"
+.TH SMECHSTRAP 1 "December 2026" "smechstrap 0.2.0" "SmechOS"
 .SH NAME
 smechstrap \- bootstrap a SmechOS root from a list of packages
 .SH SYNOPSIS
@@ -32,13 +32,32 @@ Use this .repo file (repeatable). Replaces \fB\-\-repo\-dir\fR.
 .BR \-\-only\-repo " " \fIid\fR
 Solve against this repository alone.
 .TP
-.BR \-\-snapshot " " \fIdate\fR
-Bootstrap from the frozen Snappy snapshot of that date (YYYYMMDD), and nothing else: a repository "snappy" at
-$SMECHSTRAP_SNAPPY_URL/\fIdate\fR/$basearch, with signed metadata and signed packages. The new system keeps that
-repository, so it stays on the snapshot.
+.BR \-\-snapshot " " \fIlabel\fR
+Bootstrap from a frozen snapshot repository, and nothing else: a repository at \fIurl\fR/\fIlabel\fR/$basearch with signed metadata and signed packages. The label is a name of letters, digits, ".", "_" and "-" (a date such as 20261219 is typical). The new system keeps that repository, so it stays on the snapshot. Needs \fB\-\-snapshot\-url\fR and \fB\-\-snapshot\-key\fR.
+.TP
+.BR \-\-snapshot\-url " " \fIurl\fR
+Base URL of the snapshots (or \fBSMECHSTRAP_SNAPSHOT_URL\fR). Nothing is assumed about the distribution.
+.TP
+.BR \-\-snapshot\-id " " \fIid\fR
+Repository id of the snapshot (default "snapshot").
 .TP
 .BR \-\-snapshot\-key " " \fIfile\fR
-The GPG key of the snapshot (default /etc/pki/rpm\-gpg/RPM\-GPG\-KEY\-smechos).
+The GPG key file of the snapshot (or \fBSMECHSTRAP_SNAPSHOT_KEY\fR).
+.TP
+.BR \-\-repo " " \fIid\fR=\fIurl\fR
+A repository given inline (repeatable). Replaces \fB\-\-repo\-dir\fR and \fB\-\-repo\-file\fR.
+.TP
+.BR \-\-repo\-key " " \fIfile\fR
+GPG key file for the \fB\-\-repo\fR repositories; without it they are not signature-checked.
+.TP
+.BR \-\-repo\-target " " \fIdir\fR
+Where the repository files go inside the new system (default etc/yum.repos.d).
+.TP
+.BR \-\-config " " \fIfile\fR
+Options from a file, one per line (\fIname = value\fR, or \fIname\fR for a flag); the command line comes after it. Default: \fBSMECHSTRAP_CONFIG\fR, else /etc/smechstrap.conf if it exists.
+.TP
+.B \-\-no\-skeleton
+Do not create the base directories in the root.
 .TP
 .BR \-\-enablerepo " " \fIid\fR ", " \-\-disablerepo " " \fIid\fR
 Enable or disable repositories for this run (comma-separated; * means all).
@@ -66,8 +85,14 @@ Leave the repository configuration out of the new system.
 .B SMECHSTRAP_SPK
 The spk binary.
 .TP
-.B SMECHSTRAP_SNAPPY_URL
-Base URL of the snapshots (default https://rpm.smechlabs.org/snappy).
+.B SMECHSTRAP_SNAPSHOT_URL
+Base URL of the snapshots.
+.TP
+.B SMECHSTRAP_SNAPSHOT_KEY
+GPG key file of the snapshot.
+.TP
+.B SMECHSTRAP_CONFIG
+The config file.
 .SH EXIT STATUS
 0 on success; spk's exit status when the install failed (the root is left as it is); 1 for other errors.
 .SH FILES

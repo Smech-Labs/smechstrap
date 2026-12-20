@@ -1,6 +1,6 @@
 [package]
 name = "smechstrap"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Bootstrap a SmechOS root from a list of packages (like debootstrap or pacstrap), on top of spk"
 license = "MIT"
